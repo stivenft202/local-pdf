@@ -205,23 +205,138 @@ function wrapLine(text, font, size, maxW) {
   if (cur) out.push(cur);
   return out.length ? out : [''];
 }
-// PDF -> Word básico: .docx con el texto extraído, página por página
-async function textPagesToDocx(pagesText) {
-  const paras = [];
-  pagesText.forEach((t, i) => {
-    paras.push('<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">Página ' + (i + 1) + '</w:t></w:r></w:p>');
-    for (const line of t.split('\n')) {
-      paras.push('<w:p><w:r><w:t xml:space="preserve">' + xmlEsc(line) + '</w:t></w:r></w:p>');
+// PDF -> Word con formato aproximado: usa tamaño/negrita/posición de pdf.js
+// para que una factura se parezca (encabezado grande, renglones y valores
+// alineados con tabulaciones), no texto corrido tipo bloc de notas.
+async function extractFormattedPages(bytes, onProgress) {
+  const doc = await pdfjsDoc(bytes);
+  const pages = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const view = page.getViewport({ scale: 1 });
+    try { await page.getOperatorList(); } catch (e) { /* sin nombres de fuente */ }
+    const tc = await page.getTextContent();
+    const segs = [];
+    for (const item of tc.items) {
+      if (!item.str || !item.str.trim()) continue;
+      const tr = item.transform || [1, 0, 0, 1, 0, 0];
+      const size = Math.max(6, Math.hypot(tr[2], tr[3]) || Math.abs(tr[0]) || 11);
+      const style = (tc.styles && tc.styles[item.fontName]) || {};
+      let realName = '';
+      try { const f = page.commonObjs.get(item.fontName); realName = (f && f.name) || ''; } catch (e) { /* fuente sin resolver */ }
+      const fontInfo = realName + ' ' + String(item.fontName || '') + ' ' + String(style.fontFamily || '');
+      segs.push({
+        text: cleanXmlText(item.str), x: tr[4], y: tr[5],
+        width: item.width || 0, size,
+        bold: /bold|black|heavy|semibold|demi/i.test(fontInfo),
+        italic: /italic|oblique/i.test(fontInfo),
+      });
     }
+    // agrupar por renglón (Y parecida), ordenados de arriba abajo y por X
+    segs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+    const lines = [];
+    for (const s of segs) {
+      const line = lines.find((l) => Math.abs(l.y - s.y) <= Math.max(2, s.size * 0.35));
+      if (line) { line.segs.push(s); line.size = Math.max(line.size, s.size); }
+      else lines.push({ y: s.y, size: s.size, segs: [s] });
+    }
+    for (const l of lines) l.segs.sort((a, b) => a.x - b.x);
+    pages.push({ width: view.width, height: view.height, lines });
+    if (onProgress) onProgress(i, doc.numPages);
+  }
+  return pages;
+}
+function docxRun(seg) {
+  const half = Math.max(12, Math.min(96, Math.round(seg.size * 2)));
+  const rPr = '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>' +
+    (seg.bold ? '<w:b/>' : '') + (seg.italic ? '<w:i/>' : '') +
+    '<w:sz w:val="' + half + '"/><w:szCs w:val="' + half + '"/></w:rPr>';
+  return '<w:r>' + rPr + '<w:t xml:space="preserve">' + xmlEsc(seg.text) + '</w:t></w:r>';
+}
+function formattedPageToParas(page, isFirst) {
+  const paras = [];
+  const M = 54; // margen Word aprox. en puntos
+  let prev = null;
+  for (const line of page.lines) {
+    if (!line.segs.length) continue;
+    // espacio después según la distancia al renglón anterior (párrafos)
+    let after = 40; // twips
+    if (prev) {
+      const gap = prev.y - line.y;
+      if (gap > line.size * 2.2) after = 240;
+      else if (gap > line.size * 1.6) after = 140;
+    }
+    // alineación aproximada por posición
+    const first = line.segs[0];
+    const last = line.segs[line.segs.length - 1];
+    const lineEnd = last.x + (last.width || 0);
+    const center = (first.x + lineEnd) / 2;
+    let jc = '';
+    if (line.segs.length === 1 && Math.abs(center - page.width / 2) < page.width * 0.08 && first.x > M + 30) jc = 'center';
+    else if (first.x > page.width * 0.55 && lineEnd > page.width - M - 40) jc = 'right';
+    // columnas: huecos grandes en X -> tabulaciones en la posición real
+    const tabs = [];
+    let runs = '';
+    line.segs.forEach((seg, idx) => {
+      if (idx > 0) {
+        const prevSeg = line.segs[idx - 1];
+        const gapX = seg.x - (prevSeg.x + (prevSeg.width || 0));
+        if (gapX > 18) {
+          const pos = Math.max(200, Math.round((seg.x - M) * 20));
+          tabs.push(pos);
+          runs += '<w:r><w:tab/></w:r>';
+        } else if (!/\s$/.test(prevSeg.text) && !/^\s/.test(seg.text)) {
+          runs += docxRun({ text: ' ', size: seg.size, bold: seg.bold, italic: seg.italic });
+        }
+      }
+      runs += docxRun(seg);
+    });
+    const tabsXml = tabs.length
+      ? '<w:tabs>' + tabs.map((p) => '<w:tab w:val="left" w:pos="' + p + '"/>').join('') + '</w:tabs>' : '';
+    const indent = (!jc && first.x > M + 24 && !tabs.length)
+      ? '<w:ind w:left="' + Math.round((first.x - M) * 20) + '"/>' : '';
+    paras.push('<w:p><w:pPr>' + tabsXml + indent +
+      '<w:spacing w:after="' + after + '" w:line="276" w:lineRule="auto"/>' +
+      (jc ? '<w:jc w:val="' + jc + '"/>' : '') + '</w:pPr>' + runs + '</w:p>');
+    prev = line;
+  }
+  return paras;
+}
+async function formattedPagesToDocx(pages) {
+  let paras = [];
+  pages.forEach((page, i) => {
+    if (i > 0) paras.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+    paras = paras.concat(formattedPageToParas(page, i === 0));
   });
+  if (!paras.length) paras.push('<w:p><w:r><w:t xml:space="preserve"></w:t></w:r></w:p>');
   const documentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
-    paras.join('') + '</w:body></w:document>';
+    paras.join('') +
+    '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>' +
+    '<w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>' +
+    '</w:body></w:document>';
   const zip = new JSZip();
   zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
   zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
   zip.file('word/document.xml', documentXml);
   return zip.generateAsync({ type: 'uint8array' });
+}
+async function pdfToDocx(bytes, onProgress) {
+  const pages = await extractFormattedPages(bytes, onProgress);
+  const hasText = pages.some((p) => p.lines.length);
+  if (!hasText) throw new Error('Este PDF no trae texto (parece escaneado). Primero usa OCR escaneados.');
+  return formattedPagesToDocx(pages);
+}
+// compatibilidad: texto plano por páginas (pruebas y respaldo)
+async function textPagesToDocx(pagesText) {
+  const pages = pagesText.map((t) => ({
+    width: 612, height: 792,
+    lines: cleanXmlText(t).split('\n').map((line, i) => ({
+      y: 740 - i * 16, size: 11,
+      segs: line ? [{ text: line, x: 54, width: 400, size: 11, bold: false, italic: false }] : [],
+    })).filter((l) => l.segs.length),
+  }));
+  return formattedPagesToDocx(pages);
 }
 
 // ---------- pdf.js: render y texto ----------
@@ -411,7 +526,7 @@ function toolDesc(id) {
     firmar: 'Dibuja tu firma, elige la página y toca el lugar donde va.',
     escribir: 'Escribe un texto, elige la página y toca el lugar donde va.',
     ocr: 'Para PDF escaneados o fotos sin texto. Lee el texto en español con reconocimiento local. Puede tardar según las páginas.',
-    pdf2word: 'Crea un Word (.docx) con el texto extraído página por página. Es básico: no copia el diseño ni las imágenes.',
+    pdf2word: 'Crea un Word (.docx) con formato aproximado: tamaños de letra, negritas, renglones y columnas alineadas. No copia imágenes ni colores.',
     office2pdf: 'Convierte Word, Excel o PowerPoint a PDF con su texto. Es básico: no copia el diseño, colores ni imágenes.'
   }[id] || '';
 }
@@ -744,11 +859,9 @@ async function processTool() {
       showResultText(text);
       extra = pages.length + ' páginas leídas';
     } else if (id === 'pdf2word') {
-      const pages = await extractTextPages(await fileBytes(f0), progress);
-      if (!pages.join('').trim()) throw new Error('Este PDF no trae texto (parece escaneado). Primero usa OCR escaneados.');
-      const out = await textPagesToDocx(pages);
+      const out = await pdfToDocx(await fileBytes(f0), progress);
       savedMsg = await saveResult(name0 + '.docx', out, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-      extra = 'Word básico con el texto de ' + pages.length + ' páginas (sin diseño ni imágenes)';
+      extra = 'Word con formato aproximado: tamaños, negritas y columnas (sin imágenes ni colores)';
     } else if (id === 'office2pdf') {
       const lines = await officeToLines(f0);
       const out = await textToPdf(name0, lines);
@@ -913,6 +1026,6 @@ document.addEventListener('DOMContentLoaded', init);
 window.PDFLocalTools = {
   mergePdfs, parseRanges, extractPages, organizePdf, compressLossless, compressStrong,
   imagesToPdf, protectPdf, unprotectPdf, isEncrypted, stampImage, stampText,
-  textToPdf, textPagesToDocx, extractTextPages, pdfToImages, ocrPdf, officeToLines,
+  textToPdf, textPagesToDocx, pdfToDocx, extractFormattedPages, formattedPagesToDocx, extractTextPages, pdfToImages, ocrPdf, officeToLines,
   loadPdf, APP_VERSION, cleanXmlText, xmlEsc
 };
