@@ -6,7 +6,9 @@ Android (Capacitor). Tus archivos nunca salen de tu equipo.
 Herramientas: unir, separar, comprimir, organizar páginas (rotar/mover/
 borrar), imágenes a PDF, PDF a imágenes, extraer texto, proteger/quitar
 contraseña, firmar dibujando, escribir texto, OCR en español (básico),
-PDF a Word (básico, solo texto) y Office a PDF (básico, solo texto).
+PDF a Word (formato aproximado: tamaños, negritas, colores de letra,
+imágenes en su sitio y tablas simples como tabla Word) y Office a PDF
+(básico, solo texto).
 
 ## Desarrollo
 - `npm install` — dependencias

@@ -1,7 +1,7 @@
 'use strict';
-/* PDF Local v0.1.1 — herramientas PDF 100% locales.
+/* PDF Local v0.1.2 — herramientas PDF 100% locales.
    Librerías libres vendorizadas en vendor/ (ver CREDITOS.md). */
-const APP_VERSION = '0.1.1';
+const APP_VERSION = '0.1.2';
 const REPO = 'stivenft202/local-pdf';
 const { PDFDocument, StandardFonts, rgb, degrees } = PDFLib;
 if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
@@ -205,16 +205,159 @@ function wrapLine(text, font, size, maxW) {
   if (cur) out.push(cur);
   return out.length ? out : [''];
 }
-// PDF -> Word con formato aproximado: usa tamaño/negrita/posición de pdf.js
-// para que una factura se parezca (encabezado grande, renglones y valores
-// alineados con tabulaciones), no texto corrido tipo bloc de notas.
+// PDF -> Word con formato aproximado: usa tamaño/negrita/posición/color de
+// pdf.js para que una factura se parezca (encabezado grande, renglones y
+// valores alineados, imágenes en su sitio, colores de letra y tablas
+// simples como tabla Word real), no texto corrido tipo bloc de notas.
+function matMul(m, n) { // m * n, matrices PDF [a b c d e f]
+  return [
+    m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5],
+  ];
+}
+function hexColor(rgbArr) {
+  if (!rgbArr || rgbArr.length < 3) return null;
+  const c = rgbArr.slice(0, 3).map((v) => {
+    const n = v > 1 ? v : v * 255;
+    return Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  }).join('').toUpperCase();
+  return c === '000000' ? null : c; // negro = color por defecto de Word
+}
+// Recorre la lista de operadores: color de relleno vigente en cada texto
+// mostrado e imágenes pintadas con su posición (matriz de transformación).
+function parseOperatorList(ops) {
+  const OPS = pdfjsLib.OPS;
+  const colored = []; // [{text, color}] en orden de dibujo
+  const images = [];  // [{id|inline, x, y, width, height}] y = borde inferior
+  let ctm = [1, 0, 0, 1, 0, 0];
+  let fill = null;
+  const stack = [];
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i];
+    const args = ops.argsArray[i] || [];
+    if (fn === OPS.save) stack.push({ ctm: ctm.slice(), fill });
+    else if (fn === OPS.restore) { const s = stack.pop(); if (s) { ctm = s.ctm; fill = s.fill; } }
+    else if (fn === OPS.transform) ctm = matMul(ctm, args);
+    else if (fn === OPS.setFillRGBColor) fill = hexColor(Array.from(args));
+    else if (fn === OPS.setFillGray) { const g = args[0]; fill = hexColor([g, g, g]); }
+    else if (fn === OPS.setFillCMYKColor) {
+      const [c, m, y, k] = args;
+      fill = hexColor([(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)]);
+    } else if (fn === OPS.setFillColor || fn === OPS.setFillColorN) {
+      const a = Array.from(args);
+      if (a.length === 1) fill = hexColor([a[0], a[0], a[0]]);
+      else if (a.length >= 3) fill = hexColor(a.slice(0, 3));
+    } else if (fn === OPS.showText || fn === OPS.showSpacedText ||
+               fn === OPS.nextLineShowText || fn === OPS.nextLineSetSpacingShowText) {
+      const glyphs = Array.isArray(args[0]) ? args[0] : (Array.isArray(args[1]) ? args[1] : []);
+      const text = glyphs.map((g) => (g && typeof g === 'object' ? (g.unicode || '') : '')).join('');
+      if (text) colored.push({ text: cleanXmlText(text), color: fill });
+    } else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject ||
+               fn === OPS.paintImageXObjectRepeat) {
+      // la imagen se pinta en el cuadrado unidad transformado por la CTM
+      const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => [
+        ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5],
+      ]);
+      const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]);
+      const box = {
+        x: Math.min(...xs), y: Math.min(...ys),
+        width: Math.max(...xs) - Math.min(...xs),
+        height: Math.max(...ys) - Math.min(...ys),
+      };
+      if (fn === OPS.paintInlineImageXObject) images.push({ inline: args[0], ...box });
+      else images.push({ id: args[0], ...box });
+    }
+  }
+  return { colored, images };
+}
+// Asigna a cada fragmento de texto el color con que se dibujó, emparejando
+// en orden los fragmentos de la lista de operadores con los de getTextContent.
+function assignColors(segs, colored) {
+  const norm = (s) => s.replace(/\s+/g, '');
+  let p = 0;
+  for (const seg of segs) {
+    const target = norm(seg.text);
+    if (!target) continue;
+    let acc = '', color = null, used = 0;
+    while (p + used < colored.length && acc.length < target.length) {
+      const frag = norm(colored[p + used].text);
+      if (!frag) { used++; continue; }
+      if (target.startsWith(acc + frag) || (acc + frag).startsWith(target)) {
+        if (color === null) color = colored[p + used].color;
+        acc += frag; used++;
+      } else break;
+    }
+    if (acc && (target.startsWith(acc) || acc.startsWith(target))) {
+      seg.color = color;
+      p += used;
+    } else {
+      // desincronizado: busca el fragmento unos pasos adelante
+      for (let q = p; q < Math.min(colored.length, p + 8); q++) {
+        if (norm(colored[q].text) === target) { seg.color = colored[q].color; p = q + 1; break; }
+      }
+    }
+  }
+}
+async function imageObjToPng(img) {
+  if (!img || !img.width || !img.height) return null;
+  const maxSide = 1600;
+  const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
+  const ctx = canvas.getContext('2d');
+  if (img.bitmap) {
+    ctx.drawImage(img.bitmap, 0, 0, canvas.width, canvas.height);
+  } else if (img.data) {
+    const src = document.createElement('canvas');
+    src.width = img.width; src.height = img.height;
+    const sctx = src.getContext('2d');
+    const rgba = sctx.createImageData(img.width, img.height);
+    const d = img.data, out = rgba.data, n = img.width * img.height;
+    const kind = img.kind;
+    for (let i = 0; i < n; i++) {
+      if (kind === 3) { // RGBA 32bpp
+        out.set(d.subarray(i * 4, i * 4 + 4), i * 4);
+      } else if (kind === 2) { // RGB 24bpp
+        out[i * 4] = d[i * 3]; out[i * 4 + 1] = d[i * 3 + 1]; out[i * 4 + 2] = d[i * 3 + 2]; out[i * 4 + 3] = 255;
+      } else { // gris / 1bpp aproximado
+        const v = d[i] !== undefined ? d[i] : 255;
+        out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = v; out[i * 4 + 3] = 255;
+      }
+    }
+    sctx.putImageData(rgba, 0, 0);
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+  } else return null;
+  const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+  if (!blob) return null;
+  return new Uint8Array(await blob.arrayBuffer());
+}
+async function extractPageImages(page, boxes, view) {
+  const out = [];
+  for (const box of boxes.slice(0, 50)) {
+    if (box.width < 4 || box.height < 4) continue;
+    // imagen de fondo a página completa (escaneo): no duplicarla en el Word
+    if (box.width > view.width * 0.92 && box.height > view.height * 0.92) continue;
+    let img = box.inline || null;
+    if (!img && box.id) {
+      img = await new Promise((res) => {
+        try { page.objs.get(box.id, (o) => res(o || null)); } catch (e) { res(null); }
+      });
+    }
+    const png = await imageObjToPng(img).catch(() => null);
+    if (png) out.push({ png, x: box.x, y: box.y, width: box.width, height: box.height });
+  }
+  return out;
+}
 async function extractFormattedPages(bytes, onProgress) {
   const doc = await pdfjsDoc(bytes);
   const pages = [];
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
     const view = page.getViewport({ scale: 1 });
-    try { await page.getOperatorList(); } catch (e) { /* sin nombres de fuente */ }
+    let parsed = { colored: [], images: [] };
+    try { parsed = parseOperatorList(await page.getOperatorList()); } catch (e) { /* sin operadores */ }
     const tc = await page.getTextContent();
     const segs = [];
     for (const item of tc.items) {
@@ -227,11 +370,13 @@ async function extractFormattedPages(bytes, onProgress) {
       const fontInfo = realName + ' ' + String(item.fontName || '') + ' ' + String(style.fontFamily || '');
       segs.push({
         text: cleanXmlText(item.str), x: tr[4], y: tr[5],
-        width: item.width || 0, size,
+        width: item.width || 0, size, color: null,
         bold: /bold|black|heavy|semibold|demi/i.test(fontInfo),
         italic: /italic|oblique/i.test(fontInfo),
       });
     }
+    assignColors(segs, parsed.colored);
+    const images = await extractPageImages(page, parsed.images, view);
     // agrupar por renglón (Y parecida), ordenados de arriba abajo y por X
     segs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
     const lines = [];
@@ -241,7 +386,8 @@ async function extractFormattedPages(bytes, onProgress) {
       else lines.push({ y: s.y, size: s.size, segs: [s] });
     }
     for (const l of lines) l.segs.sort((a, b) => a.x - b.x);
-    pages.push({ width: view.width, height: view.height, lines });
+    lines.sort((a, b) => b.y - a.y);
+    pages.push({ width: view.width, height: view.height, lines, images });
     if (onProgress) onProgress(i, doc.numPages);
   }
   return pages;
@@ -250,75 +396,193 @@ function docxRun(seg) {
   const half = Math.max(12, Math.min(96, Math.round(seg.size * 2)));
   const rPr = '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>' +
     (seg.bold ? '<w:b/>' : '') + (seg.italic ? '<w:i/>' : '') +
+    (seg.color ? '<w:color w:val="' + seg.color + '"/>' : '') +
     '<w:sz w:val="' + half + '"/><w:szCs w:val="' + half + '"/></w:rPr>';
   return '<w:r>' + rPr + '<w:t xml:space="preserve">' + xmlEsc(seg.text) + '</w:t></w:r>';
 }
-function formattedPageToParas(page, isFirst) {
-  const paras = [];
+function lineToPara(page, line, prev) {
   const M = 54; // margen Word aprox. en puntos
-  let prev = null;
-  for (const line of page.lines) {
-    if (!line.segs.length) continue;
-    // espacio después según la distancia al renglón anterior (párrafos)
-    let after = 40; // twips
-    if (prev) {
-      const gap = prev.y - line.y;
-      if (gap > line.size * 2.2) after = 240;
-      else if (gap > line.size * 1.6) after = 140;
-    }
-    // alineación aproximada por posición
-    const first = line.segs[0];
-    const last = line.segs[line.segs.length - 1];
-    const lineEnd = last.x + (last.width || 0);
-    const center = (first.x + lineEnd) / 2;
-    let jc = '';
-    if (line.segs.length === 1 && Math.abs(center - page.width / 2) < page.width * 0.08 && first.x > M + 30) jc = 'center';
-    else if (first.x > page.width * 0.55 && lineEnd > page.width - M - 40) jc = 'right';
-    // columnas: huecos grandes en X -> tabulaciones en la posición real
-    const tabs = [];
-    let runs = '';
-    line.segs.forEach((seg, idx) => {
-      if (idx > 0) {
-        const prevSeg = line.segs[idx - 1];
-        const gapX = seg.x - (prevSeg.x + (prevSeg.width || 0));
-        if (gapX > 18) {
-          const pos = Math.max(200, Math.round((seg.x - M) * 20));
-          tabs.push(pos);
-          runs += '<w:r><w:tab/></w:r>';
-        } else if (!/\s$/.test(prevSeg.text) && !/^\s/.test(seg.text)) {
-          runs += docxRun({ text: ' ', size: seg.size, bold: seg.bold, italic: seg.italic });
-        }
+  let after = 40; // twips
+  if (prev) {
+    const gap = prev.y - line.y;
+    if (gap > line.size * 2.2) after = 240;
+    else if (gap > line.size * 1.6) after = 140;
+  }
+  const first = line.segs[0];
+  const last = line.segs[line.segs.length - 1];
+  const lineEnd = last.x + (last.width || 0);
+  const center = (first.x + lineEnd) / 2;
+  let jc = '';
+  if (line.segs.length === 1 && Math.abs(center - page.width / 2) < page.width * 0.08 && first.x > M + 30) jc = 'center';
+  else if (first.x > page.width * 0.55 && lineEnd > page.width - M - 40) jc = 'right';
+  // columnas: huecos grandes en X -> tabulaciones en la posición real
+  const tabs = [];
+  let runs = '';
+  line.segs.forEach((seg, idx) => {
+    if (idx > 0) {
+      const prevSeg = line.segs[idx - 1];
+      const gapX = seg.x - (prevSeg.x + (prevSeg.width || 0));
+      if (gapX > 18) {
+        const pos = Math.max(200, Math.round((seg.x - M) * 20));
+        tabs.push(pos);
+        runs += '<w:r><w:tab/></w:r>';
+      } else if (!/\s$/.test(prevSeg.text) && !/^\s/.test(seg.text)) {
+        runs += docxRun({ text: ' ', size: seg.size, bold: seg.bold, italic: seg.italic, color: seg.color });
       }
-      runs += docxRun(seg);
+    }
+    runs += docxRun(seg);
+  });
+  const tabsXml = tabs.length
+    ? '<w:tabs>' + tabs.map((p) => '<w:tab w:val="left" w:pos="' + p + '"/>').join('') + '</w:tabs>' : '';
+  const indent = (!jc && first.x > M + 24 && !tabs.length)
+    ? '<w:ind w:left="' + Math.round((first.x - M) * 20) + '"/>' : '';
+  return '<w:p><w:pPr>' + tabsXml + indent +
+    '<w:spacing w:after="' + after + '" w:line="276" w:lineRule="auto"/>' +
+    (jc ? '<w:jc w:val="' + jc + '"/>' : '') + '</w:pPr>' + runs + '</w:p>';
+}
+// Tabla simple: 3+ renglones seguidos con 2+ columnas cuyos inicios en X
+// se repiten alineados. Devuelve {rows, cols} o null.
+function detectTable(lines, start) {
+  const first = lines[start];
+  if (!first || first.segs.length < 2) return null;
+  const cols = first.segs.map((s) => s.x);
+  if (cols.some((x, i) => i > 0 && x - cols[i - 1] < 24)) return null;
+  const rows = [first];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    const prevLine = rows[rows.length - 1];
+    if (prevLine.y - line.y > Math.max(30, line.size * 3)) break;
+    if (line.segs.length < 2 || line.segs.length > cols.length + 1) break;
+    const mapped = line.segs.map((s) => {
+      let best = -1, bestDist = 14;
+      cols.forEach((cx, ci) => { const d = Math.abs(s.x - cx); if (d < bestDist) { bestDist = d; best = ci; } });
+      return best;
     });
-    const tabsXml = tabs.length
-      ? '<w:tabs>' + tabs.map((p) => '<w:tab w:val="left" w:pos="' + p + '"/>').join('') + '</w:tabs>' : '';
-    const indent = (!jc && first.x > M + 24 && !tabs.length)
-      ? '<w:ind w:left="' + Math.round((first.x - M) * 20) + '"/>' : '';
-    paras.push('<w:p><w:pPr>' + tabsXml + indent +
-      '<w:spacing w:after="' + after + '" w:line="276" w:lineRule="auto"/>' +
-      (jc ? '<w:jc w:val="' + jc + '"/>' : '') + '</w:pPr>' + runs + '</w:p>');
-    prev = line;
+    if (mapped.some((c) => c < 0)) break;
+    if (new Set(mapped).size < 2) break;
+    rows.push(line);
+  }
+  return rows.length >= 3 ? { rows, cols } : null;
+}
+function tableToXml(page, table) {
+  const M = 54;
+  const textW = 10080; // twips: carta menos márgenes de 1080
+  const colW = table.cols.map((cx, i) => {
+    const next = i + 1 < table.cols.length ? table.cols[i + 1] : page.width - M;
+    return Math.max(600, Math.round((next - cx) * 20));
+  });
+  const total = colW.reduce((a, b) => a + b, 0);
+  const widths = colW.map((w) => Math.round(w * textW / total));
+  const border = '<w:tblBorders>' +
+    ['top', 'left', 'bottom', 'right', 'insideH', 'insideV']
+      .map((b) => '<w:' + b + ' w:val="single" w:sz="4" w:space="0" w:color="B0B0B0"/>').join('') +
+    '</w:tblBorders>';
+  let xml = '<w:tbl><w:tblPr><w:tblW w:w="' + textW + '" w:type="dxa"/>' + border +
+    '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>' +
+    widths.map((w) => '<w:gridCol w:w="' + w + '"/>').join('') + '</w:tblGrid>';
+  for (const line of table.rows) {
+    const cells = table.cols.map(() => []);
+    for (const seg of line.segs) {
+      let best = 0, bestDist = Infinity;
+      table.cols.forEach((cx, ci) => { const d = Math.abs(seg.x - cx); if (d < bestDist) { bestDist = d; best = ci; } });
+      cells[best].push(seg);
+    }
+    xml += '<w:tr>' + cells.map((segs, ci) => {
+      const runs = segs.map((seg, idx) => {
+        const space = idx > 0 && !/\s$/.test(segs[idx - 1].text) && !/^\s/.test(seg.text)
+          ? docxRun({ text: ' ', size: seg.size, bold: seg.bold, italic: seg.italic, color: seg.color }) : '';
+        return space + docxRun(seg);
+      }).join('');
+      return '<w:tc><w:tcPr><w:tcW w:w="' + widths[ci] + '" w:type="dxa"/></w:tcPr>' +
+        '<w:p><w:pPr><w:spacing w:after="20" w:line="276" w:lineRule="auto"/></w:pPr>' +
+        runs + '</w:p></w:tc>';
+    }).join('') + '</w:tr>';
+  }
+  return xml + '</w:tbl><w:p><w:pPr><w:spacing w:after="120"/></w:pPr></w:p>';
+}
+function imageToPara(img, relId) {
+  const maxW = 504; // puntos de texto útil en carta con márgenes de 54
+  const scale = Math.min(1, maxW / img.width);
+  const cx = Math.round(img.width * scale * 12700);
+  const cy = Math.round(img.height * scale * 12700);
+  return '<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:drawing>' +
+    '<wp:inline distT="0" distB="0" distL="0" distR="0">' +
+    '<wp:extent cx="' + cx + '" cy="' + cy + '"/>' +
+    '<wp:docPr id="' + relId + '" name="Imagen ' + relId + '"/>' +
+    '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+    '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
+    '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
+    '<pic:nvPicPr><pic:cNvPr id="' + relId + '" name="imagen' + relId + '.png"/><pic:cNvPicPr/></pic:nvPicPr>' +
+    '<pic:blipFill><a:blip r:embed="rIdImg' + relId + '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>' +
+    '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' + cx + '" cy="' + cy + '"/></a:xfrm>' +
+    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>' +
+    '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>';
+}
+function formattedPageToParas(page, imageRelIds) {
+  // bloques en orden de lectura: renglones/tablas e imágenes por su Y
+  const blocks = [];
+  let i = 0;
+  while (i < page.lines.length) {
+    const table = detectTable(page.lines, i);
+    if (table) {
+      blocks.push({ top: table.rows[0].y + table.rows[0].size, xml: tableToXml(page, table) });
+      i += table.rows.length;
+    } else {
+      const line = page.lines[i];
+      blocks.push({ top: line.y + line.size, line });
+      i++;
+    }
+  }
+  (page.images || []).forEach((img, idx) => {
+    blocks.push({ top: img.y + img.height, image: img, relId: imageRelIds[idx] });
+  });
+  blocks.sort((a, b) => b.top - a.top);
+  const paras = [];
+  let prevLine = null;
+  for (const block of blocks) {
+    if (block.image) paras.push(imageToPara(block.image, block.relId));
+    else if (block.xml) { paras.push(block.xml); prevLine = null; }
+    else { paras.push(lineToPara(page, block.line, prevLine)); prevLine = block.line; }
   }
   return paras;
 }
 async function formattedPagesToDocx(pages) {
+  // numerar imágenes de todas las páginas para sus relaciones
+  let relCounter = 0;
+  const pageRelIds = pages.map((page) => (page.images || []).map(() => ++relCounter));
   let paras = [];
   pages.forEach((page, i) => {
     if (i > 0) paras.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
-    paras = paras.concat(formattedPageToParas(page, i === 0));
+    paras = paras.concat(formattedPageToParas(page, pageRelIds[i]));
   });
   if (!paras.length) paras.push('<w:p><w:r><w:t xml:space="preserve"></w:t></w:r></w:p>');
   const documentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"' +
+    ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"' +
+    ' xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>' +
     paras.join('') +
     '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>' +
     '<w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>' +
     '</w:body></w:document>';
   const zip = new JSZip();
-  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  const hasImages = relCounter > 0;
+  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+    (hasImages ? '<Default Extension="png" ContentType="image/png"/>' : '') +
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
   zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
   zip.file('word/document.xml', documentXml);
+  if (hasImages) {
+    let rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">';
+    let n = 0;
+    for (const page of pages) {
+      for (const img of page.images || []) {
+        n++;
+        zip.file('word/media/imagen' + n + '.png', img.png);
+        rels += '<Relationship Id="rIdImg' + n + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/imagen' + n + '.png"/>';
+      }
+    }
+    zip.file('word/_rels/document.xml.rels', rels + '</Relationships>');
+  }
   return zip.generateAsync({ type: 'uint8array' });
 }
 async function pdfToDocx(bytes, onProgress) {
@@ -526,7 +790,7 @@ function toolDesc(id) {
     firmar: 'Dibuja tu firma, elige la página y toca el lugar donde va.',
     escribir: 'Escribe un texto, elige la página y toca el lugar donde va.',
     ocr: 'Para PDF escaneados o fotos sin texto. Lee el texto en español con reconocimiento local. Puede tardar según las páginas.',
-    pdf2word: 'Crea un Word (.docx) con formato aproximado: tamaños de letra, negritas, renglones y columnas alineadas. No copia imágenes ni colores.',
+    pdf2word: 'Crea un Word (.docx) con formato aproximado: tamaños, negritas, colores de letra, imágenes y tablas simples. No es copia fiel del diseño.',
     office2pdf: 'Convierte Word, Excel o PowerPoint a PDF con su texto. Es básico: no copia el diseño, colores ni imágenes.'
   }[id] || '';
 }
@@ -861,7 +1125,7 @@ async function processTool() {
     } else if (id === 'pdf2word') {
       const out = await pdfToDocx(await fileBytes(f0), progress);
       savedMsg = await saveResult(name0 + '.docx', out, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-      extra = 'Word con formato aproximado: tamaños, negritas y columnas (sin imágenes ni colores)';
+      extra = 'Word con formato aproximado: tamaños, negritas, colores, imágenes y tablas simples';
     } else if (id === 'office2pdf') {
       const lines = await officeToLines(f0);
       const out = await textToPdf(name0, lines);
