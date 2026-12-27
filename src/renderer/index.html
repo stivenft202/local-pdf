@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>PDF Local</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header id="topbar">
+  <button id="btn-back" class="icon-btn hidden" aria-label="Volver">←</button>
+  <div id="brand">
+    <div id="brand-icon">PDF</div>
+    <div>
+      <div id="brand-name">PDF Local</div>
+      <div id="brand-sub">Sin internet · 100% local</div>
+    </div>
+  </div>
+  <button id="btn-theme" class="icon-btn" aria-label="Tema oscuro o claro">🌙</button>
+</header>
+
+<main id="view-menu">
+  <div id="menu-hero">
+    <h1>¿Qué quieres hacer con tu PDF?</h1>
+    <p>Todo se procesa aquí mismo, en tu equipo. Nada se sube a internet.</p>
+  </div>
+  <div id="tools-grid"></div>
+  <button id="btn-updates">⟳ ACTUALIZACIONES</button>
+  <div id="version-label"></div>
+</main>
+
+<main id="view-tool" class="hidden">
+  <h2 id="tool-title"></h2>
+  <p id="tool-desc"></p>
+  <div id="dropzone" tabindex="0">
+    <div id="drop-icon">📄</div>
+    <div id="drop-text">Toca para elegir archivos<br><span>o arrástralos aquí</span></div>
+    <input type="file" id="file-input" class="hidden">
+  </div>
+  <div id="file-list"></div>
+  <div id="tool-options"></div>
+  <div id="thumbs" class="hidden"></div>
+  <button id="btn-process" class="primary hidden">Procesar</button>
+  <div id="status" class="hidden"></div>
+  <div id="result" class="hidden"></div>
+</main>
+
+<div id="modal" class="hidden">
+  <div id="modal-card">
+    <h3 id="modal-title"></h3>
+    <div id="modal-body"></div>
+    <div id="modal-actions"></div>
+  </div>
+</div>
+
+<script src="vendor/pdf-lib.min.js"></script>
+<script src="vendor/pdf.min.js"></script>
+<script src="vendor/jszip.min.js"></script>
+<script src="vendor/mammoth.browser.min.js"></script>
+<script src="vendor/xlsx.full.min.js"></script>
+<script src="vendor/tesseract.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

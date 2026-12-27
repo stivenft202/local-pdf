@@ -1,0 +1,5 @@
+{
+  "appId": "com.remainderstudios.pdflocal",
+  "appName": "PDF Local",
+  "webDir": "src/renderer"
+}

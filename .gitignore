@@ -1,0 +1,8 @@
+node_modules/
+dist/
+screenshots/
+versiones/
+pruebas/
+src/renderer/vendor/
+android/
+*.zip
