@@ -52,15 +52,25 @@ ipcMain.handle('app:get-info', async () => ({
 }));
 
 
-// Guardar preguntando cada vez (diálogo nativo de Windows)
+// Guardar preguntando cada vez (diálogo nativo de Windows).
+// Con filtro por extensión y extensión forzada al final: sin eso, si el
+// nombre se edita en el diálogo el archivo queda SIN extensión, Windows
+// lo muestra con icono blanco genérico y «no abre» (reporte 27 dic 2026,
+// «ACUSE DE RECIBO DIAN 2» convertido a Word).
 ipcMain.handle('file:save', async (event, payload) => {
+  const name = payload.name || 'resultado.pdf';
+  const ext = (name.match(/\.([A-Za-z0-9]+)$/) || [])[1];
+  const labels = { docx: 'Documento de Word', pdf: 'Documento PDF', txt: 'Texto', zip: 'Archivo ZIP', jpg: 'Imagen JPG', png: 'Imagen PNG' };
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'Guardar archivo',
-    defaultPath: payload.name || 'resultado.pdf'
+    defaultPath: name,
+    filters: ext ? [{ name: labels[ext.toLowerCase()] || 'Archivo', extensions: [ext] }] : undefined
   });
   if (result.canceled || !result.filePath) return { saved: false };
-  await fs.writeFile(result.filePath, Buffer.from(payload.data));
-  return { saved: true, path: result.filePath };
+  let filePath = result.filePath;
+  if (ext && !new RegExp('\\.' + ext + '$', 'i').test(filePath)) filePath += '.' + ext;
+  await fs.writeFile(filePath, Buffer.from(payload.data));
+  return { saved: true, path: filePath };
 });
 
 // Actualizador probado en Bug Report Studio v0.1.7: descarga el ZIP de la

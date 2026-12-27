@@ -1,7 +1,7 @@
 'use strict';
-/* PDF Local v0.1.2 — herramientas PDF 100% locales.
+/* PDF Local v0.1.3 — herramientas PDF 100% locales.
    Librerías libres vendorizadas en vendor/ (ver CREDITOS.md). */
-const APP_VERSION = '0.1.2';
+const APP_VERSION = '0.1.3';
 const REPO = 'stivenft202/local-pdf';
 const { PDFDocument, StandardFonts, rgb, degrees } = PDFLib;
 if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
@@ -17,6 +17,16 @@ function fmtSize(n) {
   return (n / 1048576).toFixed(2) + ' MB';
 }
 function baseName(name) { return name.replace(/\.[^.]+$/, ''); }
+// Nombre de salida Word SIEMPRE con extensión .docx: sin ella Windows
+// muestra icono blanco genérico y el archivo «no abre» (reporte 27 dic).
+// Quita rutas, extensiones de origen repetidas y caracteres inválidos.
+function docxFileName(name) {
+  let base = String(name || '').split(/[\\/]/).pop().trim();
+  base = base.replace(/\.(pdf|docx?|rtf|odt)$/i, '').trim();
+  base = base.replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ')
+    .replace(/[. ]+$/, '').trim();
+  return (base || 'documento') + '.docx';
+}
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 // XML 1.0 solo admite tab, salto de línea, retorno y caracteres >= 0x20
 // (salvo surrogados sueltos y U+FFFE/U+FFFF). El texto extraído de un PDF
@@ -232,13 +242,15 @@ function parseOperatorList(ops) {
   const images = [];  // [{id|inline, x, y, width, height}] y = borde inferior
   let ctm = [1, 0, 0, 1, 0, 0];
   let fill = null;
+  let renderMode = 0; // 3 = texto invisible (capa OCR sobre texto visible)
   const stack = [];
   for (let i = 0; i < ops.fnArray.length; i++) {
     const fn = ops.fnArray[i];
     const args = ops.argsArray[i] || [];
-    if (fn === OPS.save) stack.push({ ctm: ctm.slice(), fill });
-    else if (fn === OPS.restore) { const s = stack.pop(); if (s) { ctm = s.ctm; fill = s.fill; } }
+    if (fn === OPS.save) stack.push({ ctm: ctm.slice(), fill, renderMode });
+    else if (fn === OPS.restore) { const s = stack.pop(); if (s) { ctm = s.ctm; fill = s.fill; renderMode = s.renderMode; } }
     else if (fn === OPS.transform) ctm = matMul(ctm, args);
+    else if (fn === OPS.setTextRenderingMode) renderMode = args[0];
     else if (fn === OPS.setFillRGBColor) fill = hexColor(Array.from(args));
     else if (fn === OPS.setFillGray) { const g = args[0]; fill = hexColor([g, g, g]); }
     else if (fn === OPS.setFillCMYKColor) {
@@ -252,7 +264,7 @@ function parseOperatorList(ops) {
                fn === OPS.nextLineShowText || fn === OPS.nextLineSetSpacingShowText) {
       const glyphs = Array.isArray(args[0]) ? args[0] : (Array.isArray(args[1]) ? args[1] : []);
       const text = glyphs.map((g) => (g && typeof g === 'object' ? (g.unicode || '') : '')).join('');
-      if (text) colored.push({ text: cleanXmlText(text), color: fill });
+      if (text) colored.push({ text: cleanXmlText(text), color: fill, invisible: renderMode === 3 });
     } else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject ||
                fn === OPS.paintImageXObjectRepeat) {
       // la imagen se pinta en el cuadrado unidad transformado por la CTM
@@ -279,22 +291,24 @@ function assignColors(segs, colored) {
   for (const seg of segs) {
     const target = norm(seg.text);
     if (!target) continue;
-    let acc = '', color = null, used = 0;
+    let acc = '', color = null, used = 0, invisible = false;
     while (p + used < colored.length && acc.length < target.length) {
       const frag = norm(colored[p + used].text);
       if (!frag) { used++; continue; }
       if (target.startsWith(acc + frag) || (acc + frag).startsWith(target)) {
         if (color === null) color = colored[p + used].color;
+        if (colored[p + used].invisible) invisible = true;
         acc += frag; used++;
       } else break;
     }
     if (acc && (target.startsWith(acc) || acc.startsWith(target))) {
       seg.color = color;
+      seg.invisible = invisible;
       p += used;
     } else {
       // desincronizado: busca el fragmento unos pasos adelante
       for (let q = p; q < Math.min(colored.length, p + 8); q++) {
-        if (norm(colored[q].text) === target) { seg.color = colored[q].color; p = q + 1; break; }
+        if (norm(colored[q].text) === target) { seg.color = colored[q].color; seg.invisible = !!colored[q].invisible; p = q + 1; break; }
       }
     }
   }
@@ -335,8 +349,16 @@ async function imageObjToPng(img) {
 }
 async function extractPageImages(page, boxes, view) {
   const out = [];
+  const seenBoxes = [];
   for (const box of boxes.slice(0, 50)) {
     if (box.width < 4 || box.height < 4) continue;
+    // misma imagen pintada dos veces en el mismo sitio (logo + máscara,
+    // doble capa): en el Word salía duplicada
+    const dup = seenBoxes.some((b) =>
+      Math.abs(b.x - box.x) <= 2 && Math.abs(b.y - box.y) <= 2 &&
+      Math.abs(b.width - box.width) <= 2 && Math.abs(b.height - box.height) <= 2);
+    if (dup) continue;
+    seenBoxes.push(box);
     // imagen de fondo a página completa (escaneo): no duplicarla en el Word
     if (box.width > view.width * 0.92 && box.height > view.height * 0.92) continue;
     let img = box.inline || null;
@@ -346,7 +368,9 @@ async function extractPageImages(page, boxes, view) {
       });
     }
     const png = await imageObjToPng(img).catch(() => null);
-    if (png) out.push({ png, x: box.x, y: box.y, width: box.width, height: box.height });
+    // solo PNG de verdad: un medio inválido hace que Word rechace el .docx
+    if (png && png.length > 8 && png[0] === 0x89 && png[1] === 0x50 && png[2] === 0x4E && png[3] === 0x47)
+      out.push({ png, x: box.x, y: box.y, width: box.width, height: box.height });
   }
   return out;
 }
@@ -359,11 +383,19 @@ async function extractFormattedPages(bytes, onProgress) {
     let parsed = { colored: [], images: [] };
     try { parsed = parseOperatorList(await page.getOperatorList()); } catch (e) { /* sin operadores */ }
     const tc = await page.getTextContent();
-    const segs = [];
+    let segs = [];
     for (const item of tc.items) {
       if (!item.str || !item.str.trim()) continue;
       const tr = item.transform || [1, 0, 0, 1, 0, 0];
-      const size = Math.max(6, Math.hypot(tr[2], tr[3]) || Math.abs(tr[0]) || 11);
+      // texto rotado (membrete lateral vertical, marca de agua diagonal):
+      // no va en el flujo, salía como fragmentos sueltos entre renglones
+      const ang = Math.abs(Math.atan2(tr[1], tr[0]) * 180 / Math.PI);
+      if (ang > 12 && ang < 168) continue;
+      // fuera de la página o microscópico (capas ocultas de control)
+      if (tr[4] < -20 || tr[4] > view.width + 20 || tr[5] < -20 || tr[5] > view.height + 20) continue;
+      const rawSize = Math.hypot(tr[2], tr[3]) || Math.abs(tr[0]) || 11;
+      if (rawSize < 3) continue;
+      const size = Math.max(6, rawSize);
       const style = (tc.styles && tc.styles[item.fontName]) || {};
       let realName = '';
       try { const f = page.commonObjs.get(item.fontName); realName = (f && f.name) || ''; } catch (e) { /* fuente sin resolver */ }
@@ -376,6 +408,23 @@ async function extractFormattedPages(bytes, onProgress) {
       });
     }
     assignColors(segs, parsed.colored);
+    // Doble capa (visible + OCR invisible con el mismo texto, típico de
+    // cartas bancarias): fuera la invisible SOLO si tiene gemela visible;
+    // en un escaneo con OCR la invisible es el único texto y se conserva.
+    const normTxt = (t) => t.replace(/\s+/g, ' ').trim().toLowerCase();
+    const visibleTexts = new Set(segs.filter((x) => !x.invisible).map((x) => normTxt(x.text)));
+    segs = segs.filter((x) => !(x.invisible && visibleTexts.has(normTxt(x.text))));
+    // Duplicados visibles (mismo texto dibujado dos veces casi en el mismo
+    // sitio): se queda el de más arriba, el otro sobra.
+    segs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+    const kept = [];
+    for (const seg of segs) {
+      const dup = kept.some((k) => normTxt(k.text) === normTxt(seg.text) &&
+        Math.abs(k.y - seg.y) <= Math.max(k.size, seg.size) * 1.8 &&
+        Math.abs(k.x - seg.x) <= 60);
+      if (!dup) kept.push(seg);
+    }
+    segs = kept;
     const images = await extractPageImages(page, parsed.images, view);
     // agrupar por renglón (Y parecida), ordenados de arriba abajo y por X
     segs.sort((a, b) => (b.y - a.y) || (a.x - b.x));
@@ -387,6 +436,14 @@ async function extractFormattedPages(bytes, onProgress) {
     }
     for (const l of lines) l.segs.sort((a, b) => a.x - b.x);
     lines.sort((a, b) => b.y - a.y);
+    // renglón repetido pegado al anterior (segunda capa desplazada un
+    // renglón): fuera la copia; filas de tabla iguales van más lejos en Y
+    const lineText = (l) => l.segs.map((x) => x.text).join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    for (let li = lines.length - 1; li > 0; li--) {
+      const a = lines[li - 1], b = lines[li];
+      if (lineText(a) && lineText(a) === lineText(b) &&
+          a.y - b.y <= Math.max(a.size, b.size) * 2.2) lines.splice(li, 1);
+    }
     pages.push({ width: view.width, height: view.height, lines, images });
     if (onProgress) onProgress(i, doc.numPages);
   }
@@ -502,7 +559,8 @@ function tableToXml(page, table) {
 }
 function imageToPara(img, relId) {
   const maxW = 504; // puntos de texto útil en carta con márgenes de 54
-  const scale = Math.min(1, maxW / img.width);
+  const maxH = 648; // 9 pulgadas: una imagen altísima desborda la página
+  const scale = Math.min(1, maxW / img.width, maxH / img.height);
   const cx = Math.round(img.width * scale * 12700);
   const cy = Math.round(img.height * scale * 12700);
   return '<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:drawing>' +
@@ -1124,7 +1182,9 @@ async function processTool() {
       extra = pages.length + ' páginas leídas';
     } else if (id === 'pdf2word') {
       const out = await pdfToDocx(await fileBytes(f0), progress);
-      savedMsg = await saveResult(name0 + '.docx', out, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      if (!out || out.length < 4 || out[0] !== 0x50 || out[1] !== 0x4B)
+        throw new Error('No se pudo crear el Word. Inténtalo de nuevo.');
+      savedMsg = await saveResult(docxFileName(f0.name), out, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
       extra = 'Word con formato aproximado: tamaños, negritas, colores, imágenes y tablas simples';
     } else if (id === 'office2pdf') {
       const lines = await officeToLines(f0);
@@ -1291,5 +1351,5 @@ window.PDFLocalTools = {
   mergePdfs, parseRanges, extractPages, organizePdf, compressLossless, compressStrong,
   imagesToPdf, protectPdf, unprotectPdf, isEncrypted, stampImage, stampText,
   textToPdf, textPagesToDocx, pdfToDocx, extractFormattedPages, formattedPagesToDocx, extractTextPages, pdfToImages, ocrPdf, officeToLines,
-  loadPdf, APP_VERSION, cleanXmlText, xmlEsc
+  loadPdf, APP_VERSION, cleanXmlText, xmlEsc, docxFileName
 };
