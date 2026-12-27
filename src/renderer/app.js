@@ -1,7 +1,7 @@
 'use strict';
-/* PDF Local v0.1.0 — herramientas PDF 100% locales.
+/* PDF Local v0.1.1 — herramientas PDF 100% locales.
    Librerías libres vendorizadas en vendor/ (ver CREDITOS.md). */
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.1.1';
 const REPO = 'stivenft202/local-pdf';
 const { PDFDocument, StandardFonts, rgb, degrees } = PDFLib;
 if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
@@ -18,7 +18,25 @@ function fmtSize(n) {
 }
 function baseName(name) { return name.replace(/\.[^.]+$/, ''); }
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-function xmlEsc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+// XML 1.0 solo admite tab, salto de línea, retorno y caracteres >= 0x20
+// (salvo surrogados sueltos y U+FFFE/U+FFFF). El texto extraído de un PDF
+// puede traer caracteres de control (ej. factura EPM) que Word rechaza con
+// «Carácter xml no válido»: se quitan antes de meter texto en cualquier XML.
+function cleanXmlText(s) {
+  let out = '';
+  for (const ch of String(s)) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x9 || cp === 0xA || cp === 0xD) out += ch;
+    else if (cp >= 0x20 && cp !== 0xFFFE && cp !== 0xFFFF) out += ch;
+    // surrogados sueltos: codePointAt da 0xD800-0xDFFF y for..of los entrega solos
+    if (cp >= 0xD800 && cp <= 0xDFFF) out = out.slice(0, -1);
+  }
+  return out;
+}
+function xmlEsc(s) {
+  return cleanXmlText(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
 // pdf-lib StandardFonts solo soporta WinAnsi: quitamos lo que no cabe
 function winAnsi(s) {
   return String(s).replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]/g, '?');
@@ -233,7 +251,7 @@ async function extractTextPages(bytes, onProgress) {
       text += item.str + (item.hasEOL ? '\n' : ' ');
       lastY = y;
     }
-    pages.push(text.replace(/[ \t]+\n/g, '\n').trim());
+    pages.push(cleanXmlText(text).replace(/[ \t]+\n/g, '\n').trim());
     if (onProgress) onProgress(i, doc.numPages);
   }
   return pages;
@@ -721,7 +739,7 @@ async function processTool() {
       const pages = await ocrPdf(await fileBytes(f0), (i, total, done) => {
         if (done) setStatus('OCR: página ' + i + ' de ' + total + ' lista…');
       });
-      const text = pages.map((t, i) => '--- Página ' + (i + 1) + ' ---\n' + t).join('\n\n');
+      const text = cleanXmlText(pages.map((t, i) => '--- Página ' + (i + 1) + ' ---\n' + t).join('\n\n'));
       savedMsg = await saveResult(name0 + '-ocr.txt', new TextEncoder().encode(text), 'text/plain');
       showResultText(text);
       extra = pages.length + ' páginas leídas';
@@ -759,7 +777,7 @@ async function officeToLines(file) {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   if (ext === 'docx') {
     const res = await mammoth.extractRawText({ arrayBuffer: bytes.buffer });
-    return res.value.split('\n');
+    return res.value.split('\n').map(cleanXmlText);
   }
   if (ext === 'xlsx') {
     const wb = XLSX.read(bytes, { type: 'array' });
@@ -769,7 +787,7 @@ async function officeToLines(file) {
       const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, raw: false, defval: '' });
       for (const row of rows) lines.push(row.join('   |   '));
     }
-    return lines;
+    return lines.map(cleanXmlText);
   }
   if (ext === 'pptx') {
     const zip = await JSZip.loadAsync(bytes);
@@ -782,7 +800,7 @@ async function officeToLines(file) {
       const texts = [...xml.matchAll(/<a:t>([^<]*)<\/a:t>/g)].map((m) => m[1]);
       lines.push('', '== Diapositiva ' + (i + 1) + ' ==', ...texts);
     }
-    return lines;
+    return lines.map(cleanXmlText);
   }
   throw new Error('Formato no soportado. Usa .docx, .xlsx o .pptx.');
 }
@@ -896,5 +914,5 @@ window.PDFLocalTools = {
   mergePdfs, parseRanges, extractPages, organizePdf, compressLossless, compressStrong,
   imagesToPdf, protectPdf, unprotectPdf, isEncrypted, stampImage, stampText,
   textToPdf, textPagesToDocx, extractTextPages, pdfToImages, ocrPdf, officeToLines,
-  loadPdf, APP_VERSION
+  loadPdf, APP_VERSION, cleanXmlText, xmlEsc
 };
